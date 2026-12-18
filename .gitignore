@@ -1,0 +1,24 @@
+# Rust / Soroban build output
+/target
+**/target/
+
+# Stellar CLI state and identities — keys must never reach the repository.
+# The deploy script keeps its identity in ~/.config/stellar, outside this tree;
+# these patterns are a second line of defence.
+.stellar/
+stellar-identity*.toml
+*.identity.toml
+identity/
+keys/
+*.key
+*.pem
+*.secret
+.env
+.env.*
+
+# Local scratch
+node_modules/
+evidence/
+publish/
+.DS_Store
+*.zip
