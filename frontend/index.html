@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClaimLedger — verified airdrop claim costs, attested on Stellar</title>
+<style>
+  :root{--bg:#0b0e14;--card:#141a26;--line:#232c3f;--ink:#e8edf7;--mut:#93a1b8;--acc:#7c5cff;--ok:#2fbf71;--warn:#f5a623;--bad:#e5534b;--dust:#8a94a6}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+  header,main,footer{max-width:960px;margin:0 auto;padding:24px 20px}
+  h1{font-size:2rem;margin:.2em 0}.sub{color:var(--mut);max-width:42em}
+  .badge{display:inline-block;padding:2px 10px;border:1px solid var(--mut);color:var(--mut);border-radius:999px;font-size:.8rem}
+  .badge.live{border-color:var(--ok);color:var(--ok)}
+  .badge.offline,.badge.error{border-color:var(--warn);color:var(--warn)}
+  .controls{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}
+  input,select,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit}
+  input{flex:1;min-width:200px}button{cursor:pointer}button:hover{border-color:var(--acc)}
+  button:disabled{opacity:.55;cursor:wait}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .card h2{margin:0 0 4px;font-size:1.15rem;overflow-wrap:anywhere}.chain{color:var(--mut);font-size:.9rem}
+  .fee{font-size:1.35rem;font-weight:700;margin:10px 0 2px}.fee small{font-size:.85rem;color:var(--mut);font-weight:400}
+  .pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:.78rem;font-weight:600}
+  .Sellable{background:#123324;color:var(--ok)}.Thin{background:#33270e;color:var(--warn)}
+  .Dust{background:#242a36;color:var(--dust)}.NoPool{background:#331714;color:var(--bad)}
+  .meta{color:var(--mut);font-size:.88rem;margin-top:10px}.score{color:var(--ink);font-weight:700}
+  .note{border-left:3px solid var(--acc);padding:8px 14px;color:var(--mut);margin:20px 0}
+  .alert{border:1px solid var(--warn);border-radius:14px;padding:16px;margin:18px 0;color:var(--ink)}
+  .alert p{color:var(--mut);margin:.4em 0 1em}.alert .row{display:flex;gap:10px;flex-wrap:wrap}
+  .src{color:var(--mut);font-size:.88rem;margin:0 0 14px}
+  .offchain{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:var(--dust)}
+  footer{color:var(--mut);font-size:.88rem}code{color:var(--ink);overflow-wrap:anywhere}
+  a{color:#a99aff}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+  <span class="badge" id="badge">Connecting to Stellar testnet…</span>
+  <h1>ClaimLedger</h1>
+  <p class="sub">“Free” airdrop claims often charge a hidden claim fee, and rewards
+  often cannot be sold at all. ClaimLedger records the <strong>verified</strong> fee and
+  pool status on Stellar (Soroban), attested or disputed by other hunters, so nobody
+  has to learn it by losing gas.</p>
+  <div class="controls">
+    <input id="q" type="search" placeholder="Search project or chain…" aria-label="Search">
+    <select id="status" aria-label="Pool status">
+      <option value="">All pool statuses</option>
+      <option>Sellable</option><option>Thin</option><option>Dust</option><option>NoPool</option>
+    </select>
+    <select id="sort" aria-label="Sort">
+      <option value="score">Highest trust score</option>
+      <option value="feeAsc">Lowest claim fee</option>
+      <option value="feeDesc">Highest claim fee</option>
+    </select>
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+  <p class="src" id="source">Reading <code>get_entries()</code> from the testnet contract — read-only, no wallet needed.</p>
+</header>
+<main>
+  <div class="alert" id="alert" hidden></div>
+  <div class="grid" id="grid"></div>
+  <p class="note" id="empty" hidden>No entries match. Try clearing the search or filter.</p>
+  <div class="note">
+    How to read this: fee <strong>0</strong> means genuinely gas-only. A high fee on a
+    “free” claim is the trap this registry exists to expose. Trust score =
+    attestations − disputes, computed on-chain; reporters cannot vote on their own
+    entries, and reporter reputation rolls up across all of a hunter’s entries.
+    The seeded entries have no votes yet, so their scores honestly read 0 — the
+    contract enforces the voting rules, and this page only displays what the
+    chain returns.
+  </div>
+</main>
+<footer>
+  Contract: <a id="contract-link" href="https://lab.stellar.org/r/testnet/contract/CDZBYFDNJGOAJXFNI5VQX2BEIVR3GSBFQVWW66MYCERV6MX6U5A75453"><code>CDZBYFDNJGOAJXFNI5VQX2BEIVR3GSBFQVWW66MYCERV6MX6U5A75453</code></a>
+  on Stellar testnet ·
+  <a href="https://stellar.expert/explorer/testnet/tx/309143cb612d7f68bf508fda49f0f58c8b1172a91255fb32ff8b8c5ebe4bc938">deploy transaction</a><br>
+  This page reads the contract live through the public Soroban RPC
+  (<code>soroban-testnet.stellar.org</code>) with a simulated, unsigned transaction.
+  Nothing is signed, no wallet or extension is involved, and no fee is paid.
+  Writing from the UI — recording a claim, attesting, or disputing — is not built
+  yet; those calls work through the Stellar CLI today. Case notes are off-chain
+  context for the six seeded entries and are labeled as such. For those entries,
+  <code>evidence_hash</code> is the SHA-256 of the case note in
+  <code>scripts/deploy-testnet.sh</code>, a placeholder until claim-transaction
+  evidence is attached.
+</footer>
+<!-- Stellar SDK, pinned exactly and integrity-checked. It is the only dependency:
+     the page needs it to build the unsigned simulation and decode Soroban XDR.
+     If it fails to load, the page says so instead of showing stale data. -->
+<script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.5.0/dist/stellar-sdk.min.js"
+        integrity="sha384-aNdKfB2RHoGc/Ywyjf+Uuen9CehQ/YPSLNiD8kYm1EyaTmGwXOwKeou7PYdo1rqm"
+        crossorigin="anonymous"></script>
+<script>
+"use strict";
+const CONTRACT_ID = "CDZBYFDNJGOAJXFNI5VQX2BEIVR3GSBFQVWW66MYCERV6MX6U5A75453";
+const RPC_URL = "https://soroban-testnet.stellar.org";
+const PAGE_SIZE = 50;          // the contract caps get_entries() at 50 per call
+const MAX_ENTRIES = 1000;      // safety stop so a huge registry can't hang the tab
+const RPC_TIMEOUT_MS = 15000;
+// Simulations still need a source account in the envelope. This is the all-zero
+// Stellar address: it holds no funds, nobody has its key, and the transaction is
+// never signed or submitted. Verified against the public RPC on 18 Dec 2026.
+const READ_ONLY_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+// PoolStatus in contracts/claim-ledger/src/lib.rs: Sellable=0, Thin=1, Dust=2, NoPool=3.
+const POOL_STATUSES = ["Sellable", "Thin", "Dust", "NoPool"];
+// fee_amount is stored in the smallest unit of its asset. Only assets whose
+// decimals we actually know get a human-readable conversion; anything else is
+// shown in raw smallest units rather than guessed.
+const ASSET_DECIMALS = {BNB:18, ETH:18, XLM:7, SOL:9, USDC:6, USDT:6};
+
+// Off-chain context for the six seeded cases, keyed by entry id and checked
+// against the on-chain project name so a note can never land on the wrong entry.
+// Everything else on a card comes from the contract.
+const CASE_NOTES = {
+  "1|COINAGE (OG Coinage)": "Mint was free; claiming never was (0.0044964 BNB fee). After the 16 Dec unlock the pool drained to ~0.0084 WBNB, so a 10M-token claim grosses ~0.0000125 BNB — far below its own fee.",
+  "2|TRIFORGE": "Advertised free; claim transactions show a fixed fee. If the sale sells 0 lots, no pool opens at all.",
+  "3|BALAJIS": "Only the OG NFT mint is free. Token claim is paid and the pool opened extremely thin.",
+  "4|PARUS": "Gas-only mint, pool live but drained: a 25,000-token claim grosses less than its own gas.",
+  "5|NOEL (Christmas NFT)": "First mint genuinely gas-only (simulation value 0), but a pure collectible: no pool, no price.",
+  "6|AGC": "One of only two swappable tokens in a 52-token wallet scan — and still only dust value.",
+};
+
+// A real snapshot of the contract, captured from the public RPC on 18 Dec 2026
+// at ledger 6309266. It is NOT the data source: the page only offers it, clearly
+// labeled, if the live read fails and the reader asks for it.
+const OFFLINE_SNAPSHOT = {ledger: 6309266, captured: "18 Dec 2026", entries: [
+  {id:"1",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"COINAGE (OG Coinage)",chain:"BSC",fee_amount:"4496400000000000",fee_asset:"BNB",pool_status:2,evidence_hash:"e0b0d98c7627aeb07d15068630daa225023ec8e972dca0de211bef44407d203f",attest_count:0,dispute_count:0,created_ledger:6308559},
+  {id:"2",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"TRIFORGE",chain:"BSC",fee_amount:"2200000000000000",fee_asset:"BNB",pool_status:3,evidence_hash:"fe2d0a2351e9e35f238a4f4a95204d552b3c95ab5522f1285bced62404b22573",attest_count:0,dispute_count:0,created_ledger:6308561},
+  {id:"3",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"BALAJIS",chain:"BSC",fee_amount:"2300000000000000",fee_asset:"BNB",pool_status:1,evidence_hash:"a1b8835a6255b6f6aa6daaa4412510d466de423b0e625b3b72861717c1608393",attest_count:0,dispute_count:0,created_ledger:6308563},
+  {id:"4",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"PARUS",chain:"BSC",fee_amount:"0",fee_asset:"BNB",pool_status:2,evidence_hash:"6291959b9a26e99fd63635b9802dbcc565464baaace8f1d269f8bf4ea4d02dc2",attest_count:0,dispute_count:0,created_ledger:6308565},
+  {id:"5",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"NOEL (Christmas NFT)",chain:"BSC",fee_amount:"0",fee_asset:"BNB",pool_status:3,evidence_hash:"c4e21e9f5c02759dc12c5e043457a468d60edfbfe2d869387e285fecba0ef493",attest_count:0,dispute_count:0,created_ledger:6308566},
+  {id:"6",reporter:"GAQ3IVXZLPAQIJMV3WPT4PZ7OBTMDME4W7K5GEJZGHZS4NIBNI4E5OCF",project:"AGC",chain:"BSC",fee_amount:"0",fee_asset:"BNB",pool_status:0,evidence_hash:"5526c50ede3f08b26995c453622689f5d22e6b71fc96fa03f0dd977fc556cb14",attest_count:0,dispute_count:0,created_ledger:6308567},
+]};
+
+const el = id => document.getElementById(id);
+const grid=el('grid'), q=el('q'), st=el('status'), sort=el('sort'),
+      empty=el('empty'), badge=el('badge'), source=el('source'),
+      alertBox=el('alert'), refreshBtn=el('refresh');
+let entries = [];      // normalized rows currently on screen
+let loaded = false;    // true once we have rows (live or explicit snapshot)
+
+// On-chain strings are written by strangers. Escape every one of them.
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+// Exact decimal formatting from a BigInt — no floats, so 4496400000000000 wei
+// prints as 0.0044964 and not 0.004496400000000001.
+function formatFee(amount, asset){
+  const decimals = ASSET_DECIMALS[String(asset).toUpperCase()];
+  if (decimals === undefined) return {text: amount.toString(), raw: true};
+  const negative = amount < 0n;
+  const digits = (negative ? -amount : amount).toString().padStart(decimals + 1, "0");
+  const whole = digits.slice(0, digits.length - decimals);
+  const fraction = digits.slice(digits.length - decimals).replace(/0+$/, "");
+  const text = (negative ? "-" : "") + whole + (fraction ? "." + fraction : "");
+  return {text, raw: false};
+}
+
+function hexOf(bytes){
+  if (typeof bytes === "string") return bytes;
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// One shape for live rows and snapshot rows, so rendering can't tell them apart
+// and only the banner above the grid states where the data came from.
+function normalize(e){
+  const feeAmount = BigInt(e.fee_amount);
+  const fee = formatFee(feeAmount, e.fee_asset);
+  return {
+    id: BigInt(e.id), project: String(e.project), chain: String(e.chain),
+    reporter: String(e.reporter), feeAmount, asset: String(e.fee_asset),
+    feeText: fee.text, feeRaw: fee.raw,
+    status: POOL_STATUSES[Number(e.pool_status)] || ("Unknown (" + e.pool_status + ")"),
+    evidence: hexOf(e.evidence_hash),
+    attest: Number(e.attest_count), dispute: Number(e.dispute_count),
+    createdLedger: Number(e.created_ledger),
+    note: CASE_NOTES[String(e.id) + "|" + e.project] || null,
+  };
+}
+
+// Fees in different assets aren't comparable, and a raw smallest-unit amount
+// isn't comparable to anything. Sort by asset first, then by amount inside it;
+// today's registry is all BNB, so this reads as a plain fee sort.
+function byFee(a, b, direction){
+  const asset = a.asset.localeCompare(b.asset);
+  if (asset !== 0) return asset;
+  if (a.feeAmount !== b.feeAmount) return (a.feeAmount < b.feeAmount ? -1 : 1) * direction;
+  return a.id < b.id ? -1 : 1;
+}
+
+function render(){
+  if (!loaded) { grid.innerHTML = ""; empty.hidden = true; return; }
+  const needle = q.value.trim().toLowerCase();
+  const rows = entries.filter(e =>
+    (!st.value || e.status === st.value) &&
+    (!needle || (e.project + " " + e.chain).toLowerCase().includes(needle)));
+  rows.sort((a,b) =>
+    sort.value === "feeAsc"  ? byFee(a,b,1) :
+    sort.value === "feeDesc" ? byFee(a,b,-1) :
+    ((b.attest - b.dispute) - (a.attest - a.dispute)) || (a.id < b.id ? -1 : 1));
+  grid.innerHTML = rows.map(e => `<article class="card">
+    <h2>${esc(e.project)}</h2>
+    <div class="chain">${esc(e.chain)} · entry #${e.id} · ledger ${e.createdLedger}</div>
+    <div class="fee">${esc(e.feeText)} <small>${esc(e.asset)} claim fee${e.feeAmount===0n ? " — gas-only" : ""}${e.feeRaw ? " (smallest units, decimals unknown)" : ""}</small></div>
+    <span class="pill ${esc(e.status)}">${esc(e.status)}</span>
+    ${e.note ? `<p class="meta"><span class="offchain">Case note · off-chain</span><br>${esc(e.note)}</p>` : ""}
+    <p class="meta">Trust score <span class="score">${e.attest - e.dispute}</span>
+      (${e.attest} attest · ${e.dispute} dispute)</p>
+    <p class="meta mono">reporter ${esc(e.reporter.slice(0,8))}…${esc(e.reporter.slice(-4))}<br>
+      evidence ${esc(e.evidence.slice(0,16))}…</p></article>`).join("");
+  empty.hidden = rows.length > 0;
+  if (!rows.length) empty.textContent = entries.length
+    ? "No entries match. Try clearing the search or filter."
+    : "The contract has no entries yet.";
+}
+
+function setBanner(kind, badgeText, sourceText){
+  badge.className = "badge" + (kind ? " " + kind : "");
+  badge.textContent = badgeText;
+  source.textContent = sourceText;
+}
+
+function withTimeout(promise, label){
+  return Promise.race([promise, new Promise((_, reject) =>
+    setTimeout(() => reject(new Error(label + " timed out after " +
+      (RPC_TIMEOUT_MS/1000) + "s")), RPC_TIMEOUT_MS))]);
+}
+
+// Read one contract function by simulating an unsigned transaction. The RPC
+// executes it against current ledger state and returns the value; nothing is
+// submitted, so this costs nothing and needs no account of the reader's own.
+async function callReadOnly(server, contract, fn, args){
+  const S = window.StellarSdk;
+  const tx = new S.TransactionBuilder(new S.Account(READ_ONLY_SOURCE, "0"),
+      {fee: S.BASE_FEE, networkPassphrase: S.Networks.TESTNET})
+    .addOperation(contract.call(fn, ...args))
+    .setTimeout(30)
+    .build();
+  const sim = await withTimeout(server.simulateTransaction(tx), fn + "()");
+  if (sim.error) throw new Error(fn + "() failed on the RPC: " + sim.error);
+  if (!sim.result || !sim.result.retval)
+    throw new Error(fn + "() returned no value from the RPC");
+  return {value: S.scValToNative(sim.result.retval), ledger: sim.latestLedger};
+}
+
+async function loadLive(){
+  const S = window.StellarSdk;
+  if (!S) throw new Error("the Stellar SDK didn't load from the CDN, so the page can't decode contract data");
+  const server = new S.rpc.Server(RPC_URL);
+  const contract = new S.Contract(CONTRACT_ID);
+
+  const count = await callReadOnly(server, contract, "entry_count", []);
+  const total = Number(count.value);
+  let ledger = count.ledger;
+  const wanted = Math.min(total, MAX_ENTRIES);
+  const rows = [];
+  for (let start = 1; start <= wanted; start += PAGE_SIZE) {
+    const page = await callReadOnly(server, contract, "get_entries",
+      [S.nativeToScVal(BigInt(start), {type:"u64"}),
+       S.nativeToScVal(PAGE_SIZE, {type:"u32"})]);
+    ledger = page.ledger;
+    if (!page.value.length) break;
+    rows.push(...page.value);
+  }
+  return {rows: rows.slice(0, wanted).map(normalize), total, ledger,
+          truncated: total > wanted};
+}
+
+function showError(err){
+  loaded = false; entries = []; render();
+  setBanner("error", "Couldn't read the testnet contract",
+    "Nothing below is live data — the page would rather show you the failure than stale numbers.");
+  alertBox.hidden = false;
+  alertBox.innerHTML = `<strong>The live read failed.</strong>
+    <p>${esc(err && err.message ? err.message : String(err))}</p>
+    <p>The contract itself is on Stellar testnet either way:
+    <a href="https://lab.stellar.org/r/testnet/contract/${CONTRACT_ID}">open it in Stellar Lab</a>.</p>
+    <div class="row"><button id="retry" type="button">Try the live read again</button>
+    <button id="snapshot" type="button">Show the offline snapshot (${esc(OFFLINE_SNAPSHOT.captured)})</button></div>`;
+  el('retry').addEventListener('click', refresh);
+  el('snapshot').addEventListener('click', showSnapshot);
+}
+
+function showSnapshot(){
+  entries = OFFLINE_SNAPSHOT.entries.map(normalize);
+  loaded = true; alertBox.hidden = true;
+  setBanner("offline", "Offline snapshot — not live",
+    "A capture of the contract from " + OFFLINE_SNAPSHOT.captured + " at ledger " +
+    OFFLINE_SNAPSHOT.ledger + ". Votes or entries added since then aren't in it. " +
+    "Hit Refresh to try the chain again.");
+  render();
+}
+
+async function refresh(){
+  refreshBtn.disabled = true;
+  alertBox.hidden = true;
+  setBanner("", "Connecting to Stellar testnet…",
+    "Reading get_entries() from the testnet contract — read-only, no wallet needed.");
+  try {
+    const {rows, total, ledger, truncated} = await loadLive();
+    entries = rows; loaded = true;
+    setBanner("live", "Live from Stellar testnet",
+      rows.length + (truncated ? " of " + total : "") + " entries read from the contract at ledger " +
+      ledger + " through " + RPC_URL.replace("https://","") +
+      (truncated ? " (this page stops at " + MAX_ENTRIES + " entries)" : "") +
+      ". Read-only simulation — no wallet, no signature, no fee.");
+    render();
+  } catch (err) {
+    showError(err);
+  } finally {
+    refreshBtn.disabled = false;
+  }
+}
+
+[q, st, sort].forEach(c => c.addEventListener('input', render));
+refreshBtn.addEventListener('click', refresh);
+refresh();
+</script>
+</body>
+</html>
