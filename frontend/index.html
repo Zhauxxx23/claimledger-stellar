@@ -32,6 +32,20 @@
   footer{color:var(--mut);font-size:.88rem}code{color:var(--ink);overflow-wrap:anywhere}
   a{color:#a99aff}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;overflow-wrap:anywhere}
+  .vote{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .vote button{padding:7px 12px;font-size:.9rem}
+  .vote button.attest:hover{border-color:var(--ok)}
+  .vote button.dispute:hover{border-color:var(--bad)}
+  .vote button:disabled{cursor:default}
+  .voted{font-size:.88rem;margin-top:12px;color:var(--ok)}
+  .voted.disputed{color:var(--bad)}
+  .vstatus{font-size:.86rem;color:var(--mut);margin-top:10px;overflow-wrap:anywhere}
+  .vstatus.err{color:var(--warn)}
+  .vstatus .raw{display:block;margin-top:4px;font-size:.78rem;color:var(--dust)}
+  .panel{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:22px 0 0}
+  .panel h2{margin:0 0 6px;font-size:1.1rem}
+  .panel p{color:var(--mut);margin:.5em 0}
+  .panel .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
 </style>
 </head>
 <body>
@@ -61,14 +75,21 @@
   <div class="alert" id="alert" hidden></div>
   <div class="grid" id="grid"></div>
   <p class="note" id="empty" hidden>No entries match. Try clearing the search or filter.</p>
+  <section class="panel" id="vote-panel" hidden>
+    <h2>Try voting — no wallet, no extension, no real money</h2>
+    <div id="vote-body"></div>
+  </section>
   <div class="note">
     How to read this: fee <strong>0</strong> means genuinely gas-only. A high fee on a
     “free” claim is the trap this registry exists to expose. Trust score =
     attestations − disputes, computed on-chain; reporters cannot vote on their own
     entries, and reporter reputation rolls up across all of a hunter’s entries.
-    The seeded entries have no votes yet, so their scores honestly read 0 — the
-    contract enforces the voting rules, and this page only displays what the
-    chain returns.
+    The scores are whatever the chain returns, which for most of the seeded
+    entries is still an honest 0. Entry #1 carries one attestation, and it is
+    worth saying plainly what that vote is: the test vote that proved this
+    page’s own write flow against testnet on 18 Dec 2026, cast from a throwaway
+    demo account rather than by an independent hunter. Nobody else has voted
+    yet, and the registry doesn’t pretend otherwise.
   </div>
 </main>
 <footer>
@@ -76,10 +97,12 @@
   on Stellar testnet ·
   <a href="https://stellar.expert/explorer/testnet/tx/309143cb612d7f68bf508fda49f0f58c8b1172a91255fb32ff8b8c5ebe4bc938">deploy transaction</a><br>
   This page reads the contract live through the public Soroban RPC
-  (<code>soroban-testnet.stellar.org</code>) with a simulated, unsigned transaction.
-  Nothing is signed, no wallet or extension is involved, and no fee is paid.
-  Writing from the UI — recording a claim, attesting, or disputing — is not built
-  yet; those calls work through the Stellar CLI today. Case notes are off-chain
+  (<code>soroban-testnet.stellar.org</code>) with a simulated, unsigned transaction,
+  so simply looking at it signs nothing and pays no fee. Voting is the one thing
+  here that writes: if you click Attest or Dispute, the page creates a throwaway
+  testnet account in your browser, funds it from Friendbot, and signs that single
+  contract call with it. Recording a new claim from the UI isn't built yet — that
+  call works through the Stellar CLI today. Case notes are off-chain
   context for the six seeded entries and are labeled as such. For those entries,
   <code>evidence_hash</code> is the SHA-256 of the case note in
   <code>scripts/deploy-testnet.sh</code>, a placeholder until claim-transaction
@@ -95,6 +118,8 @@
 "use strict";
 const CONTRACT_ID = "CDZBYFDNJGOAJXFNI5VQX2BEIVR3GSBFQVWW66MYCERV6MX6U5A75453";
 const RPC_URL = "https://soroban-testnet.stellar.org";
+const FRIENDBOT_URL = "https://friendbot.stellar.org/";
+const DEMO_ACCOUNT_KEY = "claimledger-demo-account-v1";
 const PAGE_SIZE = 50;          // the contract caps get_entries() at 50 per call
 const MAX_ENTRIES = 1000;      // safety stop so a huge registry can't hang the tab
 const RPC_TIMEOUT_MS = 15000;
@@ -136,9 +161,15 @@ const OFFLINE_SNAPSHOT = {ledger: 6309266, captured: "18 Dec 2026", entries: [
 const el = id => document.getElementById(id);
 const grid=el('grid'), q=el('q'), st=el('status'), sort=el('sort'),
       empty=el('empty'), badge=el('badge'), source=el('source'),
-      alertBox=el('alert'), refreshBtn=el('refresh');
+      alertBox=el('alert'), refreshBtn=el('refresh'),
+      votePanel=el('vote-panel'), voteBody=el('vote-body');
 let entries = [];      // normalized rows currently on screen
 let loaded = false;    // true once we have rows (live or explicit snapshot)
+let live = false;      // true only when those rows came from the chain just now
+let myVotes = {};      // entry id -> "attest" | "dispute" | null, from get_vote()
+let myVotesKnown = false;
+let busyId = null;     // entry id with a vote in flight, if any
+const cardStatus = {}; // entry id -> {text, raw, error, hash} shown under the buttons
 
 // On-chain strings are written by strangers. Escape every one of them.
 function esc(s){
@@ -191,6 +222,347 @@ function byFee(a, b, direction){
   return a.id < b.id ? -1 : 1;
 }
 
+// ==== vote core start ====
+// Writing to the contract: attest / dispute from a throwaway testnet account.
+//
+// This block is deliberately self-contained. It takes the SDK and a handful of
+// constants and returns the whole write flow, touching no DOM and no storage.
+// That is what lets the test harness lift this exact text out of the page and
+// run it in Node against the real testnet, instead of testing a second copy
+// that could drift away from what the browser actually does.
+//
+// Why a throwaway account instead of a wallet extension: a judge should not
+// have to install Freighter to find out whether voting works. The keypair is
+// generated in the visitor's own browser, funded by Friendbot, and used to
+// sign one contract call. It is never sent anywhere, and this page never asks
+// anyone for a key or a seed of their own. Testnet is locked in below — the
+// RPC, the Friendbot URL, and the network passphrase are constants, so there
+// is no mainnet path and no real money anywhere in this flow.
+function createVoteCore(S, config) {
+  const { contractId, rpcUrl, friendbotUrl } = config;
+  const PASSPHRASE = S.Networks.TESTNET;
+  const server = new S.rpc.Server(rpcUrl);
+  const contract = new S.Contract(contractId);
+  // Simulations still need a source account in the envelope. All-zero address,
+  // no funds, nobody holds its key, and read calls are never signed.
+  const READ_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  // Error codes from contracts/claim-ledger/src/lib.rs. The RPC reports a
+  // contract rejection as "HostError: Error(Contract, #2)", which means
+  // nothing to a reader, so the page translates the code it actually got
+  // rather than guessing why a call failed.
+  const CONTRACT_ERRORS = {
+    1: "That entry isn't in the contract any more. Refresh the page to see what's actually there.",
+    2: "This demo account already voted on this entry. The contract allows one vote per address per entry, so it rejected this one — nothing was submitted and no fee was paid.",
+    3: "This account reported the entry, and reporters can't vote on their own entries. That's the rule that stops anyone from inflating their own score.",
+    4: "The contract rejected an empty field.",
+    5: "The contract rejected a negative claim fee.",
+  };
+
+  function contractErrorCode(message) {
+    const m = /Error\(Contract,\s*#(\d+)\)/.exec(String(message || ""));
+    return m ? Number(m[1]) : null;
+  }
+
+  // Turn whatever came back into a sentence, keeping the raw text around for
+  // anyone who wants to check our work.
+  function explain(err, what) {
+    const raw = err && err.message ? err.message : String(err);
+    const code = contractErrorCode(raw);
+    if (code !== null && CONTRACT_ERRORS[code])
+      return { message: CONTRACT_ERRORS[code], raw, code };
+    if (/timed out|timeout/i.test(raw))
+      return { message: what + " timed out. The testnet RPC may be slow right now; trying again usually works.", raw, code };
+    if (/failed to fetch|networkerror|load failed/i.test(raw))
+      return { message: "The browser couldn't reach " + rpcUrl.replace("https://", "") + ". Check the connection and try again.", raw, code };
+    // raw is already inside the sentence here, so don't hand it back twice.
+    return { message: what + " failed: " + raw, raw: null, code };
+  }
+
+  function withTimeout(promise, label, ms) {
+    return Promise.race([promise, new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(label + " timed out after " + (ms / 1000) + "s")), ms))]);
+  }
+
+  const u64 = (n) => S.nativeToScVal(BigInt(n), { type: "u64" });
+  const addressArg = (a) => new S.Address(a).toScVal();
+
+  async function read(fn, args) {
+    const tx = new S.TransactionBuilder(new S.Account(READ_SOURCE, "0"),
+        { fee: S.BASE_FEE, networkPassphrase: PASSPHRASE })
+      .addOperation(contract.call(fn, ...args))
+      .setTimeout(30)
+      .build();
+    const sim = await withTimeout(server.simulateTransaction(tx), fn + "()", 15000);
+    if (sim.error) throw new Error(sim.error);
+    if (!sim.result || !sim.result.retval)
+      throw new Error(fn + "() returned no value from the RPC");
+    return { value: S.scValToNative(sim.result.retval), ledger: sim.latestLedger };
+  }
+
+  // How this account voted on each entry, straight from get_vote(). VoteKind
+  // is Attest=0 / Dispute=1 in the contract, and None comes back as null.
+  // Reading this up front is why a card can say "you attested this" on load
+  // instead of letting someone discover it through a failed transaction.
+  async function votesOf(publicKey, entryIds) {
+    const out = {};
+    for (const id of entryIds) {
+      const { value } = await read("get_vote", [u64(id), addressArg(publicKey)]);
+      out[String(id)] = value === null || value === undefined ? null
+        : Number(value) === 0 ? "attest" : "dispute";
+    }
+    return out;
+  }
+
+  // A brand-new keypair. Nothing about it leaves the browser except the public
+  // address Friendbot needs in order to fund it.
+  function newAccount() {
+    const kp = S.Keypair.random();
+    return { publicKey: kp.publicKey(), secret: kp.secret() };
+  }
+
+  // Friendbot funds the account, then we wait until the RPC can actually see
+  // it. Skipping that wait is the classic way to get a "account not found"
+  // error one second after a successful funding.
+  async function fund(publicKey, onStep) {
+    onStep("Asking Friendbot for testnet XLM…");
+    try {
+      await withTimeout(server.fundAddress(publicKey, friendbotUrl), "Friendbot", 45000);
+    } catch (err) {
+      // Friendbot refuses to fund an account that already exists, which is
+      // fine and expected on a second visit. Only give up if the account
+      // really isn't there.
+      try { await server.getAccount(publicKey); return { alreadyFunded: true }; }
+      catch { throw err; }
+    }
+    onStep("Waiting for the funded account to appear on the RPC…");
+    for (let i = 0; i < 20; i++) {
+      try { await server.getAccount(publicKey); return { alreadyFunded: false }; }
+      catch { await new Promise((r) => setTimeout(r, 1500)); }
+    }
+    throw new Error("Friendbot accepted the request, but the account still isn't visible on the RPC");
+  }
+
+  async function isFunded(publicKey) {
+    try { await server.getAccount(publicKey); return true; } catch { return false; }
+  }
+
+  // The whole write, in the order it really happens. Simulation comes first
+  // and it is not decoration: a contract rejection surfaces there, before
+  // anything is signed or submitted, so a vote the contract won't accept
+  // costs nothing and never reaches the chain.
+  async function vote(account, entryId, kind, onStep) {
+    const fn = kind === "dispute" ? "dispute" : "attest";
+    const keypair = S.Keypair.fromSecret(account.secret);
+
+    onStep("Simulating " + fn + "() against current ledger state…");
+    const source = await withTimeout(server.getAccount(account.publicKey), "getAccount()", 15000);
+    const built = new S.TransactionBuilder(source,
+        { fee: S.BASE_FEE, networkPassphrase: PASSPHRASE })
+      .addOperation(contract.call(fn, addressArg(account.publicKey), u64(entryId)))
+      .setTimeout(60)
+      .build();
+    const sim = await withTimeout(server.simulateTransaction(built), fn + "() simulation", 20000);
+    if (sim.error) throw new Error(sim.error);
+    if (!sim.result) throw new Error(fn + "() simulation returned no result");
+    const simulatedScore = Number(S.scValToNative(sim.result.retval));
+
+    onStep("Simulation passed. Signing in this browser and submitting…");
+    const prepared = S.rpc.assembleTransaction(built, sim).build();
+    prepared.sign(keypair);
+    const sent = await withTimeout(server.sendTransaction(prepared), "Submitting the vote", 20000);
+    if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER")
+      throw new Error("the RPC didn't accept the transaction (" + sent.status + ")" +
+        (sent.errorResult ? ": " + JSON.stringify(sent.errorResult).slice(0, 300) : ""));
+
+    onStep("Submitted. Waiting for the ledger to confirm it…");
+    const done = await withTimeout(server.pollTransaction(sent.hash, { attempts: 30 }),
+      "Waiting for confirmation", 90000);
+    if (done.status !== "SUCCESS")
+      throw new Error("transaction " + sent.hash + " ended as " + done.status +
+        " instead of SUCCESS. Nothing on this page was updated from it.");
+
+    // The score the page shows next comes from this read, not from adding one
+    // to a number in JavaScript and not from the simulation's prediction.
+    onStep("Confirmed. Reading the entry back from the chain…");
+    const back = await read("get_entry", [u64(entryId)]);
+    const voteBack = await read("get_vote", [u64(entryId), addressArg(account.publicKey)]);
+    return {
+      hash: sent.hash,
+      ledger: done.ledger,
+      simulatedScore,
+      entry: back.value,
+      readLedger: back.ledger,
+      recordedVote: voteBack.value === null || voteBack.value === undefined ? null
+        : Number(voteBack.value) === 0 ? "attest" : "dispute",
+    };
+  }
+
+  return { newAccount, fund, isFunded, votesOf, vote, read, explain, contractErrorCode };
+}
+// ==== vote core end ====
+
+// ---- the page's half of voting: storage, buttons, and honest status text ----
+// The account only comes into existence when somebody clicks a vote button.
+// Reading this page creates nothing, stores nothing, and calls nothing extra.
+let voteCore = null;
+function core(){
+  if (!window.StellarSdk) throw new Error("the Stellar SDK didn't load from the CDN, so the page can't sign anything");
+  if (!voteCore) voteCore = createVoteCore(window.StellarSdk,
+    {contractId: CONTRACT_ID, rpcUrl: RPC_URL, friendbotUrl: FRIENDBOT_URL});
+  return voteCore;
+}
+
+function demoAccount(){
+  try {
+    const saved = JSON.parse(localStorage.getItem(DEMO_ACCOUNT_KEY) || "null");
+    return saved && saved.publicKey && saved.secret ? saved : null;
+  } catch { return null; }
+}
+
+function shortAddress(a){ return a.slice(0,8) + "…" + a.slice(-4); }
+function txLink(hash){
+  return `<a href="https://stellar.expert/explorer/testnet/tx/${esc(hash)}">transaction ${esc(hash.slice(0,8))}…</a>`;
+}
+
+async function refreshMyVotes(){
+  const account = demoAccount();
+  if (!account || !entries.length) return;
+  myVotes = await core().votesOf(account.publicKey, entries.map(e => e.id));
+  myVotesKnown = true;
+  render();
+}
+
+function voteControls(e){
+  if (!live) return "";   // never offer a vote against a snapshot
+  const id = String(e.id);
+  const mine = myVotesKnown ? myVotes[id] : null;
+  const status = cardStatus[id];
+  const statusHtml = status
+    ? `<p class="vstatus${status.error ? " err" : ""}" id="vstatus-${esc(id)}">${status.html}` +
+      (status.raw && status.error ? `<span class="raw">The RPC said: ${esc(status.raw)}</span>` : "") + `</p>`
+    : `<p class="vstatus" id="vstatus-${esc(id)}" hidden></p>`;
+  if (mine && busyId !== id) {
+    return `<p class="voted${mine === "dispute" ? " disputed" : ""}">Your demo account ` +
+      `${mine === "dispute" ? "disputed" : "attested"} this entry. One vote per address, ` +
+      `so the contract won't take another.</p>` + statusHtml;
+  }
+  const busy = busyId !== null;
+  return `<div class="vote">
+      <button type="button" class="attest" data-vote="attest" data-id="${esc(id)}"${busy ? " disabled" : ""}>Attest</button>
+      <button type="button" class="dispute" data-vote="dispute" data-id="${esc(id)}"${busy ? " disabled" : ""}>Dispute</button>
+    </div>` + statusHtml;
+}
+
+function setStatus(id, html, options){
+  cardStatus[id] = Object.assign({html}, options || {});
+  const node = el("vstatus-" + id);
+  if (!node) { render(); return; }
+  node.hidden = false;
+  node.className = "vstatus" + (cardStatus[id].error ? " err" : "");
+  node.innerHTML = html + (cardStatus[id].raw && cardStatus[id].error
+    ? `<span class="raw">The RPC said: ${esc(cardStatus[id].raw)}</span>` : "");
+}
+
+async function castVote(id, kind){
+  if (busyId !== null) return;
+  const entry = entries.find(e => String(e.id) === id);
+  if (!entry) return;
+  busyId = id;
+  delete cardStatus[id];
+  render();
+  const step = text => setStatus(id, esc(text));
+  try {
+    const c = core();
+    let account = demoAccount();
+    if (!account) {
+      step("Creating a throwaway testnet account in this browser…");
+      account = c.newAccount();
+      localStorage.setItem(DEMO_ACCOUNT_KEY, JSON.stringify(account));
+      renderVotePanel();
+      await c.fund(account.publicKey, step);
+    } else if (!(await c.isFunded(account.publicKey))) {
+      // Testnet resets wipe accounts. Say so, then re-fund the same address
+      // rather than quietly swapping in a different identity.
+      step("Your demo account isn't on testnet any more — testnet resets do that. Funding the same address again…");
+      await c.fund(account.publicKey, step);
+    }
+
+    if (!myVotesKnown) {
+      step("Checking whether this account has voted here before…");
+      await refreshMyVotes();
+      if (myVotes[id]) {
+        busyId = null; render();
+        setStatus(id, "Nothing was submitted. The contract already has this account's vote on this entry, and it allows one per address.");
+        return;
+      }
+      render();   // buttons come back disabled, status node exists again
+    }
+
+    const result = await c.vote(account, entry.id, kind, step);
+
+    // The card now shows the entry as the chain returned it, not our guess.
+    const fresh = normalize(result.entry);
+    entries = entries.map(e => String(e.id) === id ? fresh : e);
+    myVotes[id] = result.recordedVote || kind;
+    myVotesKnown = true;
+    busyId = null;
+    render(); renderVotePanel();
+    setStatus(id,
+      `Confirmed in ledger ${esc(result.ledger)} — ${txLink(result.hash)}. ` +
+      `Read back from the contract at ledger ${esc(result.readLedger)}: trust score ` +
+      `${fresh.attest - fresh.dispute} (${fresh.attest} attest · ${fresh.dispute} dispute).`);
+  } catch (err) {
+    busyId = null;
+    let explained;
+    try { explained = core().explain(err, kind === "dispute" ? "Disputing" : "Attesting"); }
+    catch { explained = {message: err && err.message ? err.message : String(err), raw: null}; }
+    render(); renderVotePanel();
+    setStatus(id, esc(explained.message), {error: true, raw: explained.raw});
+  }
+}
+
+function renderVotePanel(){
+  if (!live) { votePanel.hidden = true; return; }
+  votePanel.hidden = false;
+  const account = demoAccount();
+  const honesty = `<p>Attest means the recorded fee and pool status match what you'd
+    find on-chain; dispute means they don't. The contract allows one vote per
+    address per entry and won't let a reporter vote on their own entry, and this
+    page simulates the call first, so a vote the contract would reject never gets
+    submitted at all.</p>
+    <p>Worth being straight about the limit, too: a throwaway account proves the
+    flow works, it doesn't prove a vote came from a distinct hunter. Anyone can
+    make another testnet account, so treat demo votes as a demonstration. Real
+    Sybil resistance would need something like a deposit, which is designed here
+    but not implemented.</p>`;
+  if (!account) {
+    voteBody.innerHTML = `<p>You don't need Freighter or any other extension to try
+      this. The first time you click Attest or Dispute, this page creates a throwaway
+      Stellar <strong>testnet</strong> account inside your browser, funds it from
+      Friendbot, and signs that one contract call with it. Testnet XLM isn't worth
+      anything, the key never leaves your browser, and the page will never ask you
+      for a key or a seed of your own — don't give one to any page that does.</p>` + honesty;
+    return;
+  }
+  const cast = Object.entries(myVotes).filter(([, v]) => v);
+  voteBody.innerHTML = `<p>Your demo account is
+    <a href="https://stellar.expert/explorer/testnet/account/${esc(account.publicKey)}"><code>${esc(shortAddress(account.publicKey))}</code></a>,
+    a throwaway testnet account with no value. Its key lives in this browser's
+    local storage and nowhere else, which is why the page still knows how you voted
+    when you come back. ${cast.length
+      ? "It has voted on " + cast.length + (cast.length === 1 ? " entry" : " entries") + " so far."
+      : "It hasn't voted on anything yet."}</p>` + honesty +
+    `<div class="row"><button id="forget" type="button">Throw this demo account away</button>
+     <span class="src" style="margin:0">Deleting it only clears this browser. Votes it already cast stay on-chain.</span></div>`;
+  el('forget').addEventListener('click', () => {
+    localStorage.removeItem(DEMO_ACCOUNT_KEY);
+    myVotes = {}; myVotesKnown = false;
+    Object.keys(cardStatus).forEach(k => delete cardStatus[k]);
+    render(); renderVotePanel();
+  });
+}
+
 function render(){
   if (!loaded) { grid.innerHTML = ""; empty.hidden = true; return; }
   const needle = q.value.trim().toLowerCase();
@@ -210,7 +582,9 @@ function render(){
     <p class="meta">Trust score <span class="score">${e.attest - e.dispute}</span>
       (${e.attest} attest · ${e.dispute} dispute)</p>
     <p class="meta mono">reporter ${esc(e.reporter.slice(0,8))}…${esc(e.reporter.slice(-4))}<br>
-      evidence ${esc(e.evidence.slice(0,16))}…</p></article>`).join("");
+      evidence ${esc(e.evidence.slice(0,16))}…</p>${voteControls(e)}</article>`).join("");
+  grid.querySelectorAll("[data-vote]").forEach(b => b.addEventListener("click", () =>
+    castVote(b.dataset.id, b.dataset.vote)));
   empty.hidden = rows.length > 0;
   if (!rows.length) empty.textContent = entries.length
     ? "No entries match. Try clearing the search or filter."
@@ -270,7 +644,7 @@ async function loadLive(){
 }
 
 function showError(err){
-  loaded = false; entries = []; render();
+  loaded = false; live = false; entries = []; render(); renderVotePanel();
   setBanner("error", "Couldn't read the testnet contract",
     "Nothing below is live data — the page would rather show you the failure than stale numbers.");
   alertBox.hidden = false;
@@ -286,12 +660,12 @@ function showError(err){
 
 function showSnapshot(){
   entries = OFFLINE_SNAPSHOT.entries.map(normalize);
-  loaded = true; alertBox.hidden = true;
+  loaded = true; live = false; alertBox.hidden = true;
   setBanner("offline", "Offline snapshot — not live",
     "A capture of the contract from " + OFFLINE_SNAPSHOT.captured + " at ledger " +
     OFFLINE_SNAPSHOT.ledger + ". Votes or entries added since then aren't in it. " +
     "Hit Refresh to try the chain again.");
-  render();
+  render(); renderVotePanel();
 }
 
 async function refresh(){
@@ -301,13 +675,16 @@ async function refresh(){
     "Reading get_entries() from the testnet contract — read-only, no wallet needed.");
   try {
     const {rows, total, ledger, truncated} = await loadLive();
-    entries = rows; loaded = true;
+    entries = rows; loaded = true; live = true;
     setBanner("live", "Live from Stellar testnet",
       rows.length + (truncated ? " of " + total : "") + " entries read from the contract at ledger " +
       ledger + " through " + RPC_URL.replace("https://","") +
       (truncated ? " (this page stops at " + MAX_ENTRIES + " entries)" : "") +
-      ". Read-only simulation — no wallet, no signature, no fee.");
-    render();
+      ". Reading is a simulation — no wallet, no signature, no fee.");
+    render(); renderVotePanel();
+    // Only if this browser already has a demo account from an earlier vote.
+    // A first-time reader gets no account and no extra calls.
+    if (demoAccount()) refreshMyVotes().catch(() => {});
   } catch (err) {
     showError(err);
   } finally {
