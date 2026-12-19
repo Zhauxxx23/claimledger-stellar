@@ -115,18 +115,25 @@ contract's rules still bind every address — one vote per entry, no voting on y
 own entries — but real Sybil resistance would need something like a deposit,
 which is designed here and not implemented. Treat demo votes as a demonstration.
 
-### The one test vote
+### The two test votes
 
-Entry #1 (COINAGE) carries a trust score of 1, and that vote deserves an
-explanation rather than a shrug. It's the test vote that proved this page's own
-write flow against testnet on 18 Dec 2026, cast from a throwaway demo account
-(`GCTMHV2Q…YG7A`) rather than by an independent hunter:
+Entries #1 (COINAGE) and #6 (AGC) each carry a trust score of 1, and those
+votes deserve an explanation rather than a shrug. Both are test votes cast from
+throwaway demo accounts, not by independent hunters. The first proved this
+page's own write flow against testnet on 18 Dec 2026 (`GCTMHV2Q…YG7A`):
 [`1239064a…404b47`](https://stellar.expert/explorer/testnet/tx/1239064a090295b9f6bc0b284f1c0b56621974cea9fcb73b8a5c910e5f404b47),
 confirmed in ledger 6310873. COINAGE was the entry worth attesting to, since its
 0.0044964 BNB claim fee was read directly from the contract and its pool really
-did drain after the unlock. There's exactly one such vote. Manufacturing a crowd
-of them to make the scores look lively would be the sort of thing this registry
-exists to catch, so the other five entries still read 0.
+did drain after the unlock. The second, on 19 Dec 2026, was cast by clicking
+Attest on entry #6 (AGC) on the live GitHub Pages site itself
+(`GCPRWNA6…7UIQ`):
+[`4ab69fad…cdc52`](https://stellar.expert/explorer/testnet/tx/4ab69fadd4bece82f0c45217650b164cd4ff7868af288d0427f256f633fcdc52),
+confirmed in ledger 6328667. That one exists because the local test couldn't
+prove the visitor's own network path — Friendbot and the RPC answering a real
+browser from the Pages origin — and now that path is proven. There are exactly
+two such votes. Manufacturing a crowd of them to make the scores look lively
+would be the sort of thing this registry exists to catch, so the other four
+entries still read 0.
 
 ## Run the tests
 
@@ -167,8 +174,8 @@ stellar contract build
   | 5 | NOEL (Christmas NFT) | `NoPool` | [`5afefbb7…61d1c`](https://stellar.expert/explorer/testnet/tx/5afefbb7f0ff50b3304e4b75507948df9ce3fcc54d5aecbeb577052156a61d1c) |
   | 6 | AGC | `Sellable` | [`38ecf7dc…b7aad`](https://stellar.expert/explorer/testnet/tx/38ecf7dc7e498f87b5fd86d8affb9110c92bd74305b6cae61863fcb20d9b7aad) |
 
-  Five of them still read 0 (0 attest, 0 dispute), and entry #1 reads 1 because
-  of the single test vote described above. Those are the chain's answers, not
+  Four of them still read 0 (0 attest, 0 dispute), while entries #1 and #6 each
+  read 1 because of the two test votes described above. Those are the chain's answers, not
   placeholders: the contract enforces the voting rules and the page only displays
   what it returns.
 
